@@ -1,0 +1,13 @@
+# Local storage and scan exports
+storage-tracker-data/
+*.csv
+*.log
+
+# Build and editor output
+bin/
+obj/
+.vs/
+.vscode/
+*.user
+*.suo
+
