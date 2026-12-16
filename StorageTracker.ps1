@@ -71,7 +71,6 @@ function Import-LegacyAppData {
         if ((Test-Path -LiteralPath $oldPath -PathType Leaf) -and -not (Test-Path -LiteralPath $newPath -PathType Leaf)) {
             try {
                 Copy-Item -LiteralPath $oldPath -Destination $newPath -ErrorAction Stop
-                $script:PersistenceMessages.Add("Imported prior $name from LocalAppData.")
             } catch {
                 $script:PersistenceMessages.Add("Could not import prior ${name}: $($_.Exception.Message)")
             }
@@ -93,7 +92,7 @@ function Write-AtomicJson([string]$Path, [object]$Data) {
         }
         if ($script:PersistenceStatus -and -not $script:PersistenceStatus.IsDisposed) {
             $script:PersistenceStatus.ForeColor = $script:Theme.Muted
-            $script:PersistenceStatus.Text = 'History folder: ' + $script:AppRoot
+            $script:PersistenceStatus.Text = 'History saves in storage-tracker-data.'
         }
     } catch {
         Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
@@ -1221,7 +1220,7 @@ $watchControls = [System.Windows.Forms.FlowLayoutPanel]::new()
 $watchControls.Dock = 'Top'
 $watchControls.AutoSize = $true
 $watchControls.Controls.Add($script:WatchStatus)
-$script:PersistenceStatus = New-Label ('History folder: ' + $script:AppRoot) 9 $false $script:Theme.Muted
+$script:PersistenceStatus = New-Label 'History saves in storage-tracker-data.' 9 $false $script:Theme.Muted
 $watchControls.Controls.Add($script:PersistenceStatus)
 $watchControls.Controls.Add((New-Label 'Scheduled rescans (while the app is open)' 9 $false $script:Theme.Muted))
 $script:ScanSchedule = [System.Windows.Forms.ComboBox]::new()
