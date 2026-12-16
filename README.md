@@ -15,11 +15,10 @@ Double-click `Start Storage Tracker.cmd`. It uses Windows PowerShell and the bui
 - **Activity:** save scan snapshots, compare the 100 largest folders between scans, and record observed file changes with time, path, and estimated size change. Right-click a folder in the tree to exclude it from future scans.
 - **Drive history:** record free space at startup, when it changes, and at least daily while the app is open; view a chart and possible watched-folder explanations. Removable drives are included.
 - **Apps:** installed applications ordered by the size their installer reported to Windows, with any registered install location. Sizes may be missing or inaccurate.
-- **Downloads:** search and filter new files by type and date. History is kept locally under `%LOCALAPPDATA%\StorageTracker\downloads.json`.
+- **Downloads:** search and filter new files by type and date. History is kept in the app's `storage-tracker-data` folder.
 - **Monitoring:** optionally open at Windows sign-in and schedule scans hourly, every six hours, or daily while the app stays open.
 
-Activity and scan snapshots are stored locally in `%LOCALAPPDATA%\StorageTracker\activity.json` and `snapshots.json`.
-Drive-space samples and folder growth records are stored locally in `drive-history.json` and `folder-history.json`.
+Activity, scan snapshots, download records, drive-space samples, folder growth records, and settings are stored in `storage-tracker-data` beside the app. Existing history from `%LOCALAPPDATA%\StorageTracker` is copied into this folder the first time the updated app starts. The data folder is ignored by Git so personal scan history is not published.
 
 ## Limits
 
