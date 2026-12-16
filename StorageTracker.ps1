@@ -3,7 +3,15 @@ Add-Type -AssemblyName System.Drawing
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$script:AppRoot = Join-Path $env:LOCALAPPDATA 'StorageTracker'
+$script:LegacyAppRoot = Join-Path $env:LOCALAPPDATA 'StorageTracker'
+$script:AppRoot = Join-Path $PSScriptRoot 'storage-tracker-data'
+$script:PersistenceMessages = [System.Collections.Generic.List[string]]::new()
+try {
+    if (-not (Test-Path -LiteralPath $script:AppRoot -PathType Container)) { [void](New-Item -ItemType Directory -Path $script:AppRoot -Force -ErrorAction Stop) }
+} catch {
+    $script:AppRoot = $script:LegacyAppRoot
+    $script:PersistenceMessages.Add("The app folder is not writable; using LocalAppData. $($_.Exception.Message)")
+}
 $script:HistoryPath = Join-Path $script:AppRoot 'downloads.json'
 $script:DownloadRows = [System.Collections.Generic.List[object]]::new()
 $script:Watcher = $null
@@ -46,6 +54,80 @@ $script:Theme = @{
     Green      = [System.Drawing.Color]::FromArgb(112, 214, 167)
     Amber      = [System.Drawing.Color]::FromArgb(255, 198, 108)
     Border     = [System.Drawing.Color]::FromArgb(49, 59, 77)
+}
+
+function Ensure-AppDataFolder {
+    if (-not (Test-Path -LiteralPath $script:AppRoot -PathType Container)) {
+        [void](New-Item -ItemType Directory -Path $script:AppRoot -Force -ErrorAction Stop)
+    }
+}
+
+function Import-LegacyAppData {
+    if (-not (Test-Path -LiteralPath $script:LegacyAppRoot -PathType Container)) { return }
+    Ensure-AppDataFolder
+    foreach ($name in @('downloads.json','activity.json','snapshots.json','folder-history.json','drive-history.json','settings.json')) {
+        $oldPath = Join-Path $script:LegacyAppRoot $name
+        $newPath = Join-Path $script:AppRoot $name
+        if ((Test-Path -LiteralPath $oldPath -PathType Leaf) -and -not (Test-Path -LiteralPath $newPath -PathType Leaf)) {
+            try {
+                Copy-Item -LiteralPath $oldPath -Destination $newPath -ErrorAction Stop
+                $script:PersistenceMessages.Add("Imported prior $name from LocalAppData.")
+            } catch {
+                $script:PersistenceMessages.Add("Could not import prior ${name}: $($_.Exception.Message)")
+            }
+        }
+    }
+}
+
+function Write-AtomicJson([string]$Path, [object]$Data) {
+    Ensure-AppDataFolder
+    $tempPath = $Path + '.tmp'
+    $json = ConvertTo-Json -InputObject $Data -Depth 6
+    try {
+        [System.IO.File]::WriteAllText($tempPath, $json, [System.Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $Path -PathType Leaf) {
+            try { [System.IO.File]::Replace($tempPath, $Path, $null) }
+            catch { Move-Item -LiteralPath $tempPath -Destination $Path -Force -ErrorAction Stop }
+        } else {
+            [System.IO.File]::Move($tempPath, $Path)
+        }
+        if ($script:PersistenceStatus -and -not $script:PersistenceStatus.IsDisposed) {
+            $script:PersistenceStatus.ForeColor = $script:Theme.Muted
+            $script:PersistenceStatus.Text = 'History folder: ' + $script:AppRoot
+        }
+    } catch {
+        Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        if ($script:PersistenceStatus -and -not $script:PersistenceStatus.IsDisposed) {
+            $script:PersistenceStatus.ForeColor = $script:Theme.Amber
+            $script:PersistenceStatus.Text = 'Could not save history: ' + $_.Exception.Message
+        }
+        throw
+    }
+}
+
+function Save-JsonHistory([string]$Path, [object]$Data) {
+    try { Write-AtomicJson $Path @($Data) }
+    catch {
+        $message = 'Could not save ' + [System.IO.Path]::GetFileName($Path) + ': ' + $_.Exception.Message
+        $script:PersistenceMessages.Add($message)
+        if ($script:PersistenceStatus -and -not $script:PersistenceStatus.IsDisposed) {
+            $script:PersistenceStatus.ForeColor = $script:Theme.Amber
+            $script:PersistenceStatus.Text = $message
+        }
+    }
+}
+
+function Read-JsonHistory([string]$Path, [string]$Name) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+    try {
+        $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
+        $parsed = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+        return @($parsed)
+    } catch {
+        $script:PersistenceMessages.Add("Could not read $Name; its file is left in place: $($_.Exception.Message)")
+        return @()
+    }
 }
 
 function Format-Bytes([long]$Bytes) {
@@ -110,49 +192,39 @@ function New-Grid([string[]]$Columns) {
 }
 
 function Get-DownloadHistory {
-    if (-not (Test-Path $script:AppRoot)) { [void](New-Item -ItemType Directory -Path $script:AppRoot -Force) }
-    if (Test-Path $script:HistoryPath) {
-        try {
-            $saved = @(Get-Content -LiteralPath $script:HistoryPath -Raw | ConvertFrom-Json)
-            foreach ($entry in $saved) { $script:DownloadRows.Add($entry) }
-        } catch { }
-    }
+    Ensure-AppDataFolder
+    foreach ($entry in (Read-JsonHistory $script:HistoryPath 'download history')) { $script:DownloadRows.Add($entry) }
 }
 
 function Save-DownloadHistory {
-    if (-not (Test-Path $script:AppRoot)) { [void](New-Item -ItemType Directory -Path $script:AppRoot -Force) }
-    $script:DownloadRows | Select-Object -First 1000 | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:HistoryPath -Encoding UTF8
+    Save-JsonHistory $script:HistoryPath @($script:DownloadRows | Select-Object -First 1000)
 }
 
 function Load-TrackingHistory {
-    if (-not (Test-Path $script:AppRoot)) { [void](New-Item -ItemType Directory -Path $script:AppRoot -Force) }
-    try {
-        if (Test-Path $script:ActivityPath) { foreach ($row in @(Get-Content $script:ActivityPath -Raw | ConvertFrom-Json)) { $script:ActivityRows.Add($row) } }
-        if (Test-Path $script:SnapshotsPath) { foreach ($row in @(Get-Content $script:SnapshotsPath -Raw | ConvertFrom-Json)) { $script:SnapshotRows.Add($row) } }
-        if (Test-Path $script:FolderHistoryPath) { foreach ($row in @(Get-Content $script:FolderHistoryPath -Raw | ConvertFrom-Json)) { $script:FolderHistoryRows.Add($row) } }
-        if (Test-Path $script:DriveHistoryPath) { foreach ($row in @(Get-Content $script:DriveHistoryPath -Raw | ConvertFrom-Json)) { $script:DriveSamples.Add($row) } }
-    } catch { }
+    Ensure-AppDataFolder
+    foreach ($row in (Read-JsonHistory $script:ActivityPath 'activity history')) { $script:ActivityRows.Add($row) }
+    foreach ($row in (Read-JsonHistory $script:SnapshotsPath 'scan history')) { $script:SnapshotRows.Add($row) }
+    foreach ($row in (Read-JsonHistory $script:FolderHistoryPath 'folder history')) { $script:FolderHistoryRows.Add($row) }
+    foreach ($row in (Read-JsonHistory $script:DriveHistoryPath 'drive-space history')) { $script:DriveSamples.Add($row) }
 }
 
 function Save-DriveHistory {
-    if (-not (Test-Path $script:AppRoot)) { [void](New-Item -ItemType Directory -Path $script:AppRoot -Force) }
-    $script:DriveSamples | Select-Object -First 20000 | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:DriveHistoryPath -Encoding UTF8
+    Save-JsonHistory $script:DriveHistoryPath @($script:DriveSamples | Select-Object -First 20000)
 }
 
 function Save-FolderHistory {
-    if (-not (Test-Path $script:AppRoot)) { [void](New-Item -ItemType Directory -Path $script:AppRoot -Force) }
-    $script:FolderHistoryRows | Select-Object -First 20000 | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:FolderHistoryPath -Encoding UTF8
+    Save-JsonHistory $script:FolderHistoryPath @($script:FolderHistoryRows | Select-Object -First 20000)
 }
 
 function Load-AppSettings {
     try {
         if (Test-Path $script:SettingsPath) {
-            $settings = Get-Content -LiteralPath $script:SettingsPath -Raw | ConvertFrom-Json
+            $settings = Get-Content -LiteralPath $script:SettingsPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
             $script:LastScanFolder = [string]$settings.LastScanFolder
             foreach ($path in @($settings.ExcludedFolders)) { if ($path -and -not $script:ExcludedFolders.Contains([string]$path)) { $script:ExcludedFolders.Add([string]$path) } }
             return [int]$settings.ScanIntervalMinutes
         }
-    } catch { }
+    } catch { $script:PersistenceMessages.Add("Could not read app settings: $($_.Exception.Message)") }
     return 0
 }
 
@@ -160,7 +232,15 @@ function Save-AppSettings {
     if (-not (Test-Path $script:AppRoot)) { [void](New-Item -ItemType Directory -Path $script:AppRoot -Force) }
     $interval = 0
     if ($script:ScanSchedule -and $script:ScanSchedule.SelectedItem) { $interval = [int]$script:ScanSchedule.SelectedItem.Value }
-    [pscustomobject]@{ LastScanFolder = $script:LastScanFolder; ScanIntervalMinutes = $interval; ExcludedFolders = @($script:ExcludedFolders) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
+    try { Write-AtomicJson $script:SettingsPath ([pscustomobject]@{ LastScanFolder = $script:LastScanFolder; ScanIntervalMinutes = $interval; ExcludedFolders = @($script:ExcludedFolders) }) }
+    catch {
+        $message = 'Could not save app settings: ' + $_.Exception.Message
+        $script:PersistenceMessages.Add($message)
+        if ($script:PersistenceStatus -and -not $script:PersistenceStatus.IsDisposed) {
+            $script:PersistenceStatus.ForeColor = $script:Theme.Amber
+            $script:PersistenceStatus.Text = $message
+        }
+    }
 }
 
 function Update-ScanSchedule {
@@ -272,9 +352,8 @@ function Sample-DriveSpace {
 }
 
 function Save-TrackingHistory {
-    if (-not (Test-Path $script:AppRoot)) { [void](New-Item -ItemType Directory -Path $script:AppRoot -Force) }
-    $script:ActivityRows | Select-Object -First 10000 | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:ActivityPath -Encoding UTF8
-    $script:SnapshotRows | Select-Object -First 2000 | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:SnapshotsPath -Encoding UTF8
+    Save-JsonHistory $script:ActivityPath @($script:ActivityRows | Select-Object -First 10000)
+    Save-JsonHistory $script:SnapshotsPath @($script:SnapshotRows | Select-Object -First 2000)
 }
 
 function Format-Delta([long]$Bytes) {
@@ -1142,6 +1221,8 @@ $watchControls = [System.Windows.Forms.FlowLayoutPanel]::new()
 $watchControls.Dock = 'Top'
 $watchControls.AutoSize = $true
 $watchControls.Controls.Add($script:WatchStatus)
+$script:PersistenceStatus = New-Label ('History folder: ' + $script:AppRoot) 9 $false $script:Theme.Muted
+$watchControls.Controls.Add($script:PersistenceStatus)
 $watchControls.Controls.Add((New-Label 'Scheduled rescans (while the app is open)' 9 $false $script:Theme.Muted))
 $script:ScanSchedule = [System.Windows.Forms.ComboBox]::new()
 $script:ScanSchedule.DropDownStyle = 'DropDownList'
@@ -1510,10 +1591,15 @@ $script:EventTimer.add_Tick({
     }
 })
 
+Import-LegacyAppData
 Get-DownloadHistory
 Update-DownloadGrid
 $form.Add_Shown({
     Load-TrackingHistory
+    if ($script:PersistenceMessages.Count -gt 0) {
+        $script:PersistenceStatus.ForeColor = $script:Theme.Amber
+        $script:PersistenceStatus.Text = ($script:PersistenceMessages -join ' ')
+    }
     $savedInterval = Load-AppSettings
     $script:LoadingAutoStart = $true
     $script:AutoStartCheck.Checked = (Test-Path -LiteralPath (Get-StartupShortcutPath))
@@ -1547,6 +1633,17 @@ $form.Add_FormClosed({
         if ($script:ScanRunspace) { $script:ScanRunspace.Dispose() }
         if ($script:Watcher) { $script:Watcher.EnableRaisingEvents = $false; $script:Watcher.Dispose() }
         if ($script:ChangeWatcher) { $script:ChangeWatcher.EnableRaisingEvents = $false; $script:ChangeWatcher.Dispose() }
+        $queued = $null
+        while ($script:EventQueue.TryDequeue([ref]$queued)) {
+            if ($queued.Source -eq 'Folder') { Add-ActivityRecord $queued.Path $queued.Kind $queued.OldPath }
+            elseif ($queued.Source -eq 'Download') { Add-DownloadRecord $queued.Path }
+            $queued = $null
+        }
+        Save-DownloadHistory
+        Save-TrackingHistory
+        Save-FolderHistory
+        Save-DriveHistory
+        Save-AppSettings
         Unregister-Event -SourceIdentifier 'StorageTracker.DownloadCreated' -ErrorAction SilentlyContinue
         Unregister-Event -SourceIdentifier 'StorageTracker.DownloadRenamed' -ErrorAction SilentlyContinue
         Unregister-Event -SourceIdentifier 'StorageTracker.WatchedCreated' -ErrorAction SilentlyContinue
