@@ -38,6 +38,9 @@ $script:DriveTimer = $null
 $script:TreemapRects = @()
 $script:TreemapItems = @()
 $script:EventQueue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+$script:CommonWatchers = [System.Collections.Generic.List[object]]::new()
+$script:ActivityDirty = $false
+$script:LastActivityFlush = [datetime]::Now
 $script:EventTimer = $null
 $script:ScanWorker = $null
 $script:ScanPowerShell = $null
@@ -279,8 +282,71 @@ function Update-DriveHistoryGrid {
     if (-not $script:DriveHistoryGrid) { return }
     $script:DriveHistoryGrid.Rows.Clear()
     foreach ($sample in $script:DriveSamples) {
-        [void]$script:DriveHistoryGrid.Rows.Add($sample.Time, $sample.Drive, (Format-Bytes ([long]$sample.Free)), (Format-Bytes ([long]$sample.Used)), (Format-Delta ([long]$sample.FreeDelta)), $sample.Cause)
+        $index = $script:DriveHistoryGrid.Rows.Add($sample.Time, $sample.Drive, (Format-Bytes ([long]$sample.Free)), (Format-Bytes ([long]$sample.Used)), (Format-Delta ([long]$sample.FreeDelta)), $sample.Cause)
+        $script:DriveHistoryGrid.Rows[$index].Tag = $sample
     }
+}
+
+function Get-DriveChangeExplanation([string]$Root, [datetime]$Since, [datetime]$Until, [long]$FreeDelta) {
+    if ($FreeDelta -eq 0) { return [pscustomobject]@{ Summary = 'Free space unchanged since the previous reading.'; Evidence = @() } }
+    $wantedSign = if ($FreeDelta -lt 0) { 1 } else { -1 }
+    $byPath = @{}
+    foreach ($row in $script:ActivityRows) {
+        if ($row.Event -notin @('Created','Changed','Deleted','Renamed','Downloaded')) { continue }
+        $time = [datetime]::MinValue
+        if (-not [datetime]::TryParse([string]$row.Time, [ref]$time) -or $time -le $Since -or $time -gt $Until) { continue }
+        $path = [string]$row.Path
+        if (-not $path.StartsWith($Root, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not $byPath.ContainsKey($path)) {
+            $byPath[$path] = [pscustomobject]@{ Path = $path; Bytes = [long]0; Time = $row.Time; Event = $row.Event }
+        }
+        $byPath[$path].Bytes += [long]$row.Bytes
+    }
+    $evidence = @($byPath.Values | Where-Object { ([math]::Sign([long]$_.Bytes)) -eq $wantedSign } | Sort-Object { [math]::Abs([double]$_.Bytes) } -Descending | Select-Object -First 5)
+    if ($evidence.Count -eq 0) {
+        $evidence = @($script:ActivityRows | Where-Object {
+            $time = [datetime]::MinValue
+            $_.Event -eq 'Folder growth' -and [datetime]::TryParse([string]$_.Time, [ref]$time) -and $time -gt $Since -and $time -le $Until -and ([string]$_.Path).StartsWith($Root, [System.StringComparison]::OrdinalIgnoreCase) -and ([math]::Sign([long]$_.Bytes)) -eq $wantedSign
+        } | Sort-Object { [math]::Abs([double]$_.Bytes) } -Descending | Select-Object -First 5)
+        if ($evidence.Count -gt 0) {
+            return [pscustomobject]@{ Summary = 'Possible folder growth from a scan comparison: ' + $evidence[0].Path + ' (' + (Format-Delta ([long]$evidence[0].Bytes)) + ')'; Evidence = $evidence }
+        }
+        return [pscustomobject]@{ Summary = 'Source unknown. No matching change was observed in watched folders.'; Evidence = @() }
+    }
+    $summary = 'Possible: ' + $evidence[0].Path + ' (' + (Format-Delta ([long]$evidence[0].Bytes)) + ')'
+    if ($evidence.Count -gt 1) { $summary += ' and ' + ($evidence.Count - 1) + ' other candidate(s)' }
+    return [pscustomobject]@{ Summary = $summary; Evidence = $evidence }
+}
+
+function Show-DriveChangeDetails($Sample) {
+    if (-not $Sample) { return }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('Drive ' + $Sample.Drive + ' at ' + $Sample.Time)
+    $lines.Add('Change in free space: ' + (Format-Delta ([long]$Sample.FreeDelta)))
+    $lines.Add([string]$Sample.Cause)
+    foreach ($item in @($Sample.Evidence)) {
+        if (-not $item) { continue }
+        $lines.Add('')
+        $lines.Add(([string]$item.Event) + '  ' + (Format-Delta ([long]$item.Bytes)) + '  ' + ([string]$item.Time))
+        $lines.Add([string]$item.Path)
+        $ownerHint = Get-StorageFolderHint ([string]$item.Path)
+        if ($ownerHint) { $lines.Add('Possible app folder: ' + $ownerHint) }
+    }
+    $lines.Add('')
+    $lines.Add('These are possible matches from observed activity. Other changes may have happened outside watched folders.')
+    [System.Windows.Forms.MessageBox]::Show(($lines -join [Environment]::NewLine), 'Storage change details') | Out-Null
+}
+
+function Get-StorageFolderHint([string]$Path) {
+    foreach ($root in @($env:LOCALAPPDATA, $env:APPDATA, $env:ProgramData)) {
+        if (-not $root) { continue }
+        $prefix = $root.TrimEnd('\') + '\'
+        if ($Path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $parts = @($Path.Substring($prefix.Length).Split('\'))
+            if ($parts.Count -gt 1) { return (($parts | Select-Object -First ([math]::Min(2, $parts.Count - 1))) -join '\') }
+        }
+    }
+    return ''
 }
 
 function Sample-DriveSpace {
@@ -302,17 +368,7 @@ function Sample-DriveSpace {
                 $delta = [long]0
                 $previousTime = $now.AddDays(-1)
             }
-            $related = @($script:ActivityRows | Where-Object {
-                $eventTime = [datetime]::MinValue
-                [datetime]::TryParse([string]$_.Time, [ref]$eventTime) -and $eventTime -gt $previousTime -and $eventTime -le $now -and ([string]$_.Path).StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) -and $_.Event -ne 'Scan snapshot'
-            })
-            if ($related.Count -gt 0) {
-                $cause = "$($related.Count) file change(s) observed in watched folders; this may explain some of the change"
-            } elseif ($previous.Count -gt 0 -and $delta -ne 0) {
-                $cause = 'No matching watched-folder event; source is unknown'
-            } else {
-                $cause = 'Starting free-space reading'
-            }
+            $explanation = if ($previous.Count -gt 0) { Get-DriveChangeExplanation $root $previousTime $now $delta } else { [pscustomobject]@{ Summary = 'First free-space reading for this drive.'; Evidence = @() } }
             $sample = [pscustomobject]@{
                 Time = $now.ToString('yyyy-MM-dd HH:mm:ss')
                 Root = $root
@@ -322,7 +378,8 @@ function Sample-DriveSpace {
                 Used = $total - $free
                 Total = $total
                 FreeDelta = [long]$delta
-                Cause = $cause
+                Cause = $explanation.Summary
+                Evidence = @($explanation.Evidence)
             }
             $script:DriveSamples.Insert(0, $sample)
         } catch { }
@@ -415,18 +472,19 @@ function Add-ActivityRow([string]$Kind, [string]$Path, [long]$Delta, [string]$No
     $row = [pscustomobject]@{ Time = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); Event = $Kind; Change = (Format-Delta $Delta); Bytes = $Delta; Path = $Path; Note = $Note }
     $script:ActivityRows.Insert(0, $row)
     while ($script:ActivityRows.Count -gt 10000) { $script:ActivityRows.RemoveAt($script:ActivityRows.Count - 1) }
-    Save-TrackingHistory
-    if ($script:ActivityGrid -and -not $script:ActivityGrid.IsDisposed) { Update-ActivityGrid }
+    $script:ActivityDirty = $true
 }
 
 function Add-ActivityRecord([string]$Path, [string]$Kind, [string]$OldPath = '') {
+    if ($Path.StartsWith(($script:AppRoot.TrimEnd('\') + '\'), [System.StringComparison]::OrdinalIgnoreCase)) { return }
     foreach ($excludedPath in $script:ExcludedFolders) {
         $normalized = ([string]$excludedPath).TrimEnd('\')
         if ($Path.Equals($normalized, [System.StringComparison]::OrdinalIgnoreCase) -or $Path.StartsWith(($normalized + '\'), [System.StringComparison]::OrdinalIgnoreCase)) { return }
     }
     $previous = [long]0
-    if ($Kind -eq 'Renamed' -and $OldPath -and $script:FolderIndex.ContainsKey($OldPath)) { $previous = [long]$script:FolderIndex[$OldPath] }
-    elseif ($script:FolderIndex.ContainsKey($Path)) { $previous = [long]$script:FolderIndex[$Path] }
+    $knownPrevious = $false
+    if ($Kind -eq 'Renamed' -and $OldPath -and $script:FolderIndex.ContainsKey($OldPath)) { $previous = [long]$script:FolderIndex[$OldPath]; $knownPrevious = $true }
+    elseif ($script:FolderIndex.ContainsKey($Path)) { $previous = [long]$script:FolderIndex[$Path]; $knownPrevious = $true }
     $current = [long]0
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
         try { $current = [long](Get-Item -LiteralPath $Path -ErrorAction Stop).Length } catch { }
@@ -434,10 +492,63 @@ function Add-ActivityRecord([string]$Path, [string]$Kind, [string]$OldPath = '')
     if ($Kind -eq 'Deleted') { $script:FolderIndex.Remove($Path) | Out-Null }
     elseif ($Kind -eq 'Renamed') { $script:FolderIndex.Remove($OldPath) | Out-Null; $script:FolderIndex[$Path] = $current }
     else { $script:FolderIndex[$Path] = $current }
-    $delta = $current - $previous
+    $delta = if (-not $knownPrevious -and $Kind -ne 'Created') { [long]0 } else { $current - $previous }
+    if (-not $knownPrevious -and $Kind -eq 'Changed') { return }
     if ($Kind -eq 'Changed' -and $delta -eq 0) { return }
-    $note = if ($Kind -eq 'Changed') { 'File size changed while watched' } elseif ($Kind -eq 'Created') { 'New file observed in watched folder' } elseif ($Kind -eq 'Deleted') { 'File removed from watched folder' } else { 'File renamed or moved within watched folder' }
+    $note = if (-not $knownPrevious -and $Kind -ne 'Created') { 'Previous size was not recorded' } elseif ($Kind -eq 'Changed') { 'File size changed while watched' } elseif ($Kind -eq 'Created') { 'New file observed in watched folder' } elseif ($Kind -eq 'Deleted') { 'File removed from watched folder' } else { 'File renamed or moved within watched folder' }
     Add-ActivityRow $Kind $Path $delta $note
+}
+
+function Test-CommonWatchCoverage([string]$Path) {
+    foreach ($entry in $script:CommonWatchers) {
+        $root = ([string]$entry.Root).TrimEnd('\')
+        if ($Path.Equals($root, [System.StringComparison]::OrdinalIgnoreCase) -or $Path.StartsWith(($root + '\'), [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+function Start-CommonFolderWatchers {
+    $roots = @(
+        (Join-Path $env:USERPROFILE 'Downloads'),
+        [Environment]::GetFolderPath('Desktop'),
+        [Environment]::GetFolderPath('MyDocuments'),
+        $env:LOCALAPPDATA,
+        $env:APPDATA
+    )
+    foreach ($root in $roots | Where-Object { $_ } | Select-Object -Unique) {
+        if (-not (Test-Path -LiteralPath $root -PathType Container) -or (Test-CommonWatchCoverage $root)) { continue }
+        $watcher = $null
+        $ids = [System.Collections.Generic.List[string]]::new()
+        try {
+            $watcher = [System.IO.FileSystemWatcher]::new($root)
+            $watcher.IncludeSubdirectories = $true
+            $watcher.NotifyFilter = [System.IO.NotifyFilters]'FileName, Size, LastWrite'
+            $watcher.InternalBufferSize = 32768
+            foreach ($kind in @('Created','Changed','Deleted','Renamed')) {
+                $id = 'StorageTracker.Common.' + [guid]::NewGuid().ToString('N')
+                $message = [pscustomobject]@{ Queue = $script:EventQueue; Kind = $kind }
+                Register-ObjectEvent -InputObject $watcher -EventName $kind -SourceIdentifier $id -MessageData $message -Action {
+                    $eventArgs = $Event.SourceEventArgs
+                    $old = if ($Event.MessageData.Kind -eq 'Renamed') { $eventArgs.OldFullPath } else { '' }
+                    $Event.MessageData.Queue.Enqueue([pscustomobject]@{ Source = 'Folder'; Kind = $Event.MessageData.Kind; Path = $eventArgs.FullPath; OldPath = $old })
+                } | Out-Null
+                $ids.Add($id)
+            }
+            $watcher.EnableRaisingEvents = $true
+            $script:CommonWatchers.Add([pscustomobject]@{ Root = $root; Watcher = $watcher; Ids = $ids })
+        } catch {
+            foreach ($id in $ids) { Unregister-Event -SourceIdentifier $id -ErrorAction SilentlyContinue }
+            if ($watcher) { $watcher.Dispose() }
+        }
+    }
+}
+
+function Stop-CommonFolderWatchers {
+    foreach ($entry in $script:CommonWatchers) {
+        try { $entry.Watcher.EnableRaisingEvents = $false; $entry.Watcher.Dispose() } catch { }
+        foreach ($id in $entry.Ids) { Unregister-Event -SourceIdentifier $id -ErrorAction SilentlyContinue }
+    }
+    $script:CommonWatchers.Clear()
 }
 
 function Update-ActivityGrid {
@@ -451,6 +562,11 @@ function Start-FolderWatcher([string]$Folder) {
     }
     foreach ($id in @('StorageTracker.WatchedCreated','StorageTracker.WatchedChanged','StorageTracker.WatchedDeleted','StorageTracker.WatchedRenamed')) {
         Unregister-Event -SourceIdentifier $id -ErrorAction SilentlyContinue
+    }
+    $script:ChangeWatcher = $null
+    if (Test-CommonWatchCoverage $Folder) {
+        $script:WatchStatus.Text = 'Watching ' + $Folder + ' through automatic folder monitoring'
+        return
     }
     try {
         $script:ChangeWatcher = [System.IO.FileSystemWatcher]::new($Folder)
@@ -598,6 +714,10 @@ function Add-DownloadRecord([string]$Path) {
         })
         while ($script:DownloadRows.Count -gt 1000) { $script:DownloadRows.RemoveAt($script:DownloadRows.Count - 1) }
         Save-DownloadHistory
+        $watchedRoot = if ($script:ChangeWatcher) { [string]$script:ChangeWatcher.Path } else { '' }
+        if (-not (Test-CommonWatchCoverage $file.FullName) -and (-not $watchedRoot -or -not $file.FullName.StartsWith(($watchedRoot.TrimEnd('\') + '\'), [System.StringComparison]::OrdinalIgnoreCase))) {
+            Add-ActivityRow 'Downloaded' $file.FullName ([long]$file.Length) 'Download observed while the app was open'
+        }
         if ($script:DownloadGrid -and -not $script:DownloadGrid.IsDisposed) { Update-DownloadGrid }
         if ($script:DownloadStatus -and -not $script:DownloadStatus.IsDisposed) { $script:DownloadStatus.Text = 'Watching Downloads · just added ' + $file.Name }
     } catch { }
@@ -691,7 +811,11 @@ function Complete-Scan($Result) {
     $script:ScanProgress.Visible = $false
     $script:CancelScanButton.Visible = $false
     $script:ScanRoot = $Result.Root
-    $script:FolderIndex = $Result.Index
+    $scanPrefix = ([string]$Result.Root).TrimEnd('\') + '\'
+    foreach ($key in @($script:FolderIndex.Keys)) {
+        if ([string]$key -and ([string]$key).StartsWith($scanPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { $script:FolderIndex.Remove($key) }
+    }
+    foreach ($key in $Result.Index.Keys) { $script:FolderIndex[$key] = $Result.Index[$key] }
     $script:FolderSizes = $Result.FolderSizes
     $script:TopScanFiles = @($Result.Files)
     $script:DuplicateButton.Enabled = ($script:TopScanFiles.Count -gt 1)
@@ -1290,7 +1414,7 @@ $script:DriveChoice.ForeColor = $script:Theme.Foreground
 $driveControls.Controls.Add($script:DriveChoice)
 $script:SampleNowButton = New-Button 'Record space now'
 $driveControls.Controls.Add($script:SampleNowButton)
-$driveControls.Controls.Add((New-Label 'Samples every minute while open. Negative free-space change means storage was used; watched-folder matches are clues, not proof.' 9 $false $script:Theme.Muted))
+$driveControls.Controls.Add((New-Label 'Double-click a reading for possible files and app folders. Samples every minute while open.' 9 $false $script:Theme.Muted))
 $driveHistoryLayout.Controls.Add($driveControls, 0, 1)
 $driveSplit = [System.Windows.Forms.SplitContainer]::new()
 $driveSplit.Dock = 'Fill'
@@ -1308,6 +1432,10 @@ $script:DriveHistoryGrid.Columns[2].FillWeight = 12
 $script:DriveHistoryGrid.Columns[3].FillWeight = 12
 $script:DriveHistoryGrid.Columns[4].FillWeight = 12
 $script:DriveHistoryGrid.Columns[5].FillWeight = 35
+$script:DriveHistoryGrid.add_CellDoubleClick({
+    param($sender, $eventArgs)
+    if ($eventArgs.RowIndex -ge 0) { Show-DriveChangeDetails $sender.Rows[$eventArgs.RowIndex].Tag }
+})
 $driveSplit.Panel2.Controls.Add($script:DriveHistoryGrid)
 $driveHistoryLayout.Controls.Add($driveSplit, 0, 2)
 $script:DriveChoice.Add_SelectedIndexChanged({ if ($script:DriveChart) { $script:DriveChart.Invalidate() } })
@@ -1588,6 +1716,12 @@ $script:EventTimer.add_Tick({
             $script:DuplicateButton.Enabled = ($script:TopScanFiles.Count -gt 1)
         }
     }
+    if ($script:ActivityDirty -and ((Get-Date) - $script:LastActivityFlush).TotalSeconds -ge 5) {
+        Save-TrackingHistory
+        if ($script:ActivityGrid -and -not $script:ActivityGrid.IsDisposed) { Update-ActivityGrid }
+        $script:ActivityDirty = $false
+        $script:LastActivityFlush = Get-Date
+    }
 })
 
 Import-LegacyAppData
@@ -1616,13 +1750,16 @@ $form.Add_Shown({
     $script:DriveTimer.Interval = 60000
     $script:DriveTimer.add_Tick({ Sample-DriveSpace })
     $script:DriveTimer.Start()
+    Start-CommonFolderWatchers
     Start-DownloadWatcher
+    if ($script:LastScanFolder -and (Test-Path -LiteralPath $script:LastScanFolder -PathType Container)) { Start-FolderWatcher $script:LastScanFolder }
     $script:EventTimer.Start()
     if ($savedInterval -gt 0 -and $script:LastScanFolder -and (Test-Path -LiteralPath $script:LastScanFolder -PathType Container)) { Start-Scan $script:LastScanFolder }
 })
 $form.Add_FormClosed({
     try {
         if ($script:EventTimer) { $script:EventTimer.Stop(); $script:EventTimer.Dispose() }
+        Stop-CommonFolderWatchers
         if ($script:ScanCancellation) { $script:ScanCancellation.Cancel() }
         if ($script:DuplicateJob) { Stop-Job -Job $script:DuplicateJob -ErrorAction SilentlyContinue; Remove-Job -Job $script:DuplicateJob -Force -ErrorAction SilentlyContinue }
         if ($script:DriveTimer) { $script:DriveTimer.Stop(); $script:DriveTimer.Dispose() }
