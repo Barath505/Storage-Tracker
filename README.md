@@ -17,8 +17,13 @@ Double-click `Start Storage Tracker.cmd`. It uses Windows PowerShell and the bui
 - **Apps:** installed applications ordered by the size their installer reported to Windows, with any registered install location. Sizes may be missing or inaccurate.
 - **Downloads:** search and filter new files by type and date. History is kept in the app's `storage-tracker-data` folder.
 - **Monitoring:** optionally open at Windows sign-in and schedule scans hourly, every six hours, or daily while the app stays open.
+- **Review queue:** review older downloads, installers, temporary files, and backups from the largest 300 scanned files. Choose the age threshold, mark paths to keep, and copy a selected file to an archive folder. Keep marks also block the app's Recycle Bin action for that path.
+- **Activity search:** search paths, events, and details, or filter by date. Up to 1,000 matching entries are displayed at a time.
+- **Compare scans:** choose two saved scans of the same folder to compare totals and changes in folders present in both saved summaries.
 
 Activity, scan snapshots, download records, drive-space samples, folder growth records, and settings are stored in `storage-tracker-data` beside the app. Existing history from `%LOCALAPPDATA%\StorageTracker` is copied into this folder the first time the updated app starts. The data folder is ignored by Git so personal scan history is not published.
+
+See [Research notes](RESEARCH_NOTES.md) for the design decisions and remaining limitations.
 
 ## Limits
 
@@ -32,4 +37,5 @@ Activity, scan snapshots, download records, drive-space samples, folder growth r
 - This prototype uses normal folder traversal. It does not use WizTree's direct NTFS MFT scan, so whole-drive scans can take much longer.
 - Scanning a large folder can take time. Access-restricted folders are skipped where Windows denies access.
 - Cleanup is always manual. The app never removes files automatically; the explicit cleanup action sends only the selected file to the Recycle Bin after confirmation.
+- Archive copies leave the original in place and therefore do not free space. Older saved scans may lack folder summaries for comparison. Folder totals can overlap because folders contain subfolders.
 
