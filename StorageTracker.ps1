@@ -30,6 +30,10 @@ $script:DriveHistoryPath = Join-Path $script:AppRoot 'drive-history.json'
 $script:SettingsPath = Join-Path $script:AppRoot 'settings.json'
 $script:LastScanFolder = ''
 $script:ExcludedFolders = [System.Collections.Generic.List[string]]::new()
+$script:KeepPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$script:ReviewDays = 90
+$script:PreferencesLoaded = $false
+$script:ActivityFilterChanged = $null
 $script:ScanTimer = $null
 $script:LoadingAutoStart = $false
 $script:DuplicateJob = $null
@@ -224,6 +228,8 @@ function Load-AppSettings {
             $settings = Get-Content -LiteralPath $script:SettingsPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
             $script:LastScanFolder = [string]$settings.LastScanFolder
             foreach ($path in @($settings.ExcludedFolders)) { if ($path -and -not $script:ExcludedFolders.Contains([string]$path)) { $script:ExcludedFolders.Add([string]$path) } }
+            foreach ($path in @($settings.KeepPaths)) { if ($path) { [void]$script:KeepPaths.Add([string]$path) } }
+            if ([int]$settings.ReviewDays -in @(30,90,180,365)) { $script:ReviewDays = [int]$settings.ReviewDays }
             return [int]$settings.ScanIntervalMinutes
         }
     } catch { $script:PersistenceMessages.Add("Could not read app settings: $($_.Exception.Message)") }
@@ -234,7 +240,7 @@ function Save-AppSettings {
     if (-not (Test-Path $script:AppRoot)) { [void](New-Item -ItemType Directory -Path $script:AppRoot -Force) }
     $interval = 0
     if ($script:ScanSchedule -and $script:ScanSchedule.SelectedItem) { $interval = [int]$script:ScanSchedule.SelectedItem.Value }
-    try { Write-AtomicJson $script:SettingsPath ([pscustomobject]@{ LastScanFolder = $script:LastScanFolder; ScanIntervalMinutes = $interval; ExcludedFolders = @($script:ExcludedFolders) }) }
+    try { Write-AtomicJson $script:SettingsPath ([pscustomobject]@{ LastScanFolder = $script:LastScanFolder; ScanIntervalMinutes = $interval; ExcludedFolders = @($script:ExcludedFolders | ForEach-Object { $_ }); KeepPaths = @($script:KeepPaths | ForEach-Object { $_ }); ReviewDays = $script:ReviewDays }) }
     catch {
         $message = 'Could not save app settings: ' + $_.Exception.Message
         $script:PersistenceMessages.Add($message)
@@ -288,7 +294,7 @@ function Update-DriveHistoryGrid {
 }
 
 function Get-DriveChangeExplanation([string]$Root, [datetime]$Since, [datetime]$Until, [long]$FreeDelta) {
-    if ($FreeDelta -eq 0) { return [pscustomobject]@{ Summary = 'Free space unchanged since the previous reading.'; Evidence = @() } }
+    if ($FreeDelta -eq 0) { return [pscustomobject]@{ Summary = 'Free space unchanged since the previous reading.'; Evidence = @(); ObservedUsedDelta = 0; UnexplainedUsedDelta = 0 } }
     $wantedSign = if ($FreeDelta -lt 0) { 1 } else { -1 }
     $byPath = @{}
     foreach ($row in $script:ActivityRows) {
@@ -303,19 +309,22 @@ function Get-DriveChangeExplanation([string]$Root, [datetime]$Since, [datetime]$
         $byPath[$path].Bytes += [long]$row.Bytes
     }
     $evidence = @($byPath.Values | Where-Object { ([math]::Sign([long]$_.Bytes)) -eq $wantedSign } | Sort-Object { [math]::Abs([double]$_.Bytes) } -Descending | Select-Object -First 5)
+    $observed = [long]0
+    foreach ($entry in $byPath.Values) { $observed += [long]$entry.Bytes }
+    $unexplained = -$FreeDelta - $observed
     if ($evidence.Count -eq 0) {
         $evidence = @($script:ActivityRows | Where-Object {
             $time = [datetime]::MinValue
             $_.Event -eq 'Folder growth' -and [datetime]::TryParse([string]$_.Time, [ref]$time) -and $time -gt $Since -and $time -le $Until -and ([string]$_.Path).StartsWith($Root, [System.StringComparison]::OrdinalIgnoreCase) -and ([math]::Sign([long]$_.Bytes)) -eq $wantedSign
         } | Sort-Object { [math]::Abs([double]$_.Bytes) } -Descending | Select-Object -First 5)
         if ($evidence.Count -gt 0) {
-            return [pscustomobject]@{ Summary = 'Possible folder growth from a scan comparison: ' + $evidence[0].Path + ' (' + (Format-Delta ([long]$evidence[0].Bytes)) + ')'; Evidence = $evidence }
+            return [pscustomobject]@{ Summary = 'Possible folder change from a scan comparison: ' + $evidence[0].Path + ' (' + (Format-Delta ([long]$evidence[0].Bytes)) + ')'; Evidence = $evidence; ObservedUsedDelta = $observed; UnexplainedUsedDelta = $unexplained }
         }
-        return [pscustomobject]@{ Summary = 'Source unknown. No matching change was observed in watched folders.'; Evidence = @() }
+        return [pscustomobject]@{ Summary = 'Source unknown. No matching change was observed in watched folders.'; Evidence = @(); ObservedUsedDelta = $observed; UnexplainedUsedDelta = $unexplained }
     }
     $summary = 'Possible: ' + $evidence[0].Path + ' (' + (Format-Delta ([long]$evidence[0].Bytes)) + ')'
     if ($evidence.Count -gt 1) { $summary += ' and ' + ($evidence.Count - 1) + ' other candidate(s)' }
-    return [pscustomobject]@{ Summary = $summary; Evidence = $evidence }
+    return [pscustomobject]@{ Summary = $summary; Evidence = $evidence; ObservedUsedDelta = $observed; UnexplainedUsedDelta = $unexplained }
 }
 
 function Show-DriveChangeDetails($Sample) {
@@ -324,6 +333,10 @@ function Show-DriveChangeDetails($Sample) {
     $lines.Add('Drive ' + $Sample.Drive + ' at ' + $Sample.Time)
     $lines.Add('Change in free space: ' + (Format-Delta ([long]$Sample.FreeDelta)))
     $lines.Add([string]$Sample.Cause)
+    if ($null -ne $Sample.PSObject.Properties['UnexplainedUsedDelta']) {
+        $lines.Add('Estimated observed file change: ' + (Format-Delta ([long]$Sample.ObservedUsedDelta)))
+        $lines.Add('Difference not accounted for by observed files: ' + (Format-Delta ([long]$Sample.UnexplainedUsedDelta)))
+    }
     foreach ($item in @($Sample.Evidence)) {
         if (-not $item) { continue }
         $lines.Add('')
@@ -380,6 +393,8 @@ function Sample-DriveSpace {
                 FreeDelta = [long]$delta
                 Cause = $explanation.Summary
                 Evidence = @($explanation.Evidence)
+                ObservedUsedDelta = $explanation.ObservedUsedDelta
+                UnexplainedUsedDelta = $explanation.UnexplainedUsedDelta
             }
             $script:DriveSamples.Insert(0, $sample)
         } catch { }
@@ -552,8 +567,102 @@ function Stop-CommonFolderWatchers {
 }
 
 function Update-ActivityGrid {
+    if (-not $script:ActivityGrid -or $script:ActivityGrid.IsDisposed) { return }
     $script:ActivityGrid.Rows.Clear()
-    foreach ($row in $script:ActivityRows) { [void]$script:ActivityGrid.Rows.Add($row.Time, $row.Event, $row.Change, $row.Path, $row.Note) }
+    $query = if ($script:ActivitySearch) { $script:ActivitySearch.Text.Trim() } else { '' }
+    $period = if ($script:ActivityPeriod) { [string]$script:ActivityPeriod.SelectedItem } else { 'All time' }
+    $cutoff = switch ($period) { 'Today' { (Get-Date).Date }; 'Last 7 days' { (Get-Date).AddDays(-7) }; 'Last 30 days' { (Get-Date).AddDays(-30) }; default { [datetime]::MinValue } }
+    $shown = 0
+    $script:ActivityGrid.SuspendLayout()
+    foreach ($row in $script:ActivityRows) {
+        $time = [datetime]::MinValue
+        if ($cutoff -gt [datetime]::MinValue -and (-not [datetime]::TryParse([string]$row.Time, [ref]$time) -or $time -lt $cutoff)) { continue }
+        if ($query -and (([string]$row.Path + ' ' + $row.Event + ' ' + $row.Note).IndexOf($query, [System.StringComparison]::OrdinalIgnoreCase) -lt 0)) { continue }
+        [void]$script:ActivityGrid.Rows.Add($row.Time, $row.Event, $row.Change, $row.Path, $row.Note)
+        $shown++
+        if ($shown -ge 1000) { break }
+    }
+    $script:ActivityGrid.ResumeLayout()
+    if ($script:ActivityCountLabel) { $script:ActivityCountLabel.Text = "Showing $shown matching entries, up to 1,000 at a time." }
+}
+
+function Get-ReviewReason($File) {
+    $date = [datetime]::MinValue
+    $old = [datetime]::TryParse([string]$File.Modified, [ref]$date) -and $date -lt (Get-Date).AddDays(-$script:ReviewDays)
+    $extension = [System.IO.Path]::GetExtension([string]$File.Path).ToLowerInvariant()
+    $downloads = (Join-Path $env:USERPROFILE 'Downloads').TrimEnd('\') + '\'
+    if ($old -and ([string]$File.Path).StartsWith($downloads, [System.StringComparison]::OrdinalIgnoreCase)) { return 'Older download. Check whether you still need it.' }
+    if ($old -and $extension -in @('.exe','.msi','.msix','.appx','.iso')) { return 'Older installer. Check whether setup is still needed.' }
+    if ($extension -in @('.tmp','.temp','.bak')) { return 'Temporary or backup file. Verify its purpose first.' }
+    return 'Large file. Review its purpose before deciding.'
+}
+
+function Update-ReviewGrid {
+    if (-not $script:ReviewGrid) { return }
+    $script:ReviewGrid.Rows.Clear()
+    $mode = [string]$script:ReviewMode.SelectedItem
+    $files = @($script:TopScanFiles)
+    if ($mode -eq 'Kept paths') {
+        foreach ($path in $script:KeepPaths) {
+            $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+            if ($item -and -not $item.PSIsContainer) {
+                [void]$script:ReviewGrid.Rows.Add($item.Name, (Format-Bytes $item.Length), $item.LastWriteTime.ToString('yyyy-MM-dd'), 'Marked to keep', $item.FullName)
+            } else { [void]$script:ReviewGrid.Rows.Add([System.IO.Path]::GetFileName($path), 'Unavailable', '', 'Marked to keep', $path) }
+        }
+        return
+    }
+    foreach ($file in $files) {
+        if ($script:KeepPaths.Contains([string]$file.Path)) { continue }
+        $reason = Get-ReviewReason $file
+        if ($mode -eq 'Suggestions' -and $reason.StartsWith('Large file.')) { continue }
+        [void]$script:ReviewGrid.Rows.Add($file.Name, (Format-Bytes ([long]$file.Size)), $file.Modified, $reason, $file.Path)
+    }
+}
+
+function Update-ScanComparisonChoices {
+    if (-not $script:CompareRoot) { return }
+    $selected = [string]$script:CompareRoot.SelectedItem
+    $roots = @($script:SnapshotRows | ForEach-Object { [string]$_.Root } | Where-Object { $_ } | Select-Object -Unique)
+    $script:CompareRoot.Items.Clear()
+    foreach ($root in $roots) { [void]$script:CompareRoot.Items.Add($root) }
+    if ($selected -and $script:CompareRoot.Items.Contains($selected)) { $script:CompareRoot.SelectedItem = $selected }
+    elseif ($script:CompareRoot.Items.Count -gt 0) { $script:CompareRoot.SelectedIndex = 0 }
+}
+
+function Update-ComparisonDates {
+    if (-not $script:CompareEarlier -or -not $script:CompareLater) { return }
+    $root = [string]$script:CompareRoot.SelectedItem
+    $script:CompareEarlier.Items.Clear(); $script:CompareLater.Items.Clear()
+    $rows = @($script:SnapshotRows | Where-Object { $_.Root -eq $root } | Sort-Object Time)
+    foreach ($row in $rows) {
+        $choice = [pscustomobject]@{ Label = ([string]$row.Time + '  ' + (Format-Bytes ([long]$row.Bytes))); Snapshot = $row }
+        [void]$script:CompareEarlier.Items.Add($choice); [void]$script:CompareLater.Items.Add($choice)
+    }
+    if ($rows.Count -gt 0) { $script:CompareEarlier.SelectedIndex = 0; $script:CompareLater.SelectedIndex = $rows.Count - 1 }
+}
+
+function Show-ScanComparison {
+    $a = $script:CompareEarlier.SelectedItem
+    $b = $script:CompareLater.SelectedItem
+    $script:CompareGrid.Rows.Clear()
+    if (-not $a -or -not $b -or [string]$a.Snapshot.Time -ge [string]$b.Snapshot.Time) {
+        $script:CompareStatus.Text = 'Choose two different scans, with the earlier scan first.'
+        return
+    }
+    $before = $a.Snapshot; $after = $b.Snapshot
+    $script:CompareStatus.Text = 'Folder total changed by ' + (Format-Delta ([long]$after.Bytes - [long]$before.Bytes)) + '. Rows compare folders present in both scans and may overlap.'
+    $oldFolders = @{}
+    foreach ($folder in @($before.Folders)) { if ($folder) { $oldFolders[[string]$folder.Path] = [long]$folder.Bytes } }
+    $changes = @(foreach ($folder in @($after.Folders)) {
+        if ($folder -and $oldFolders.ContainsKey([string]$folder.Path)) {
+            $old = [long]$oldFolders[[string]$folder.Path]; $new = [long]$folder.Bytes
+            if ($new -ne $old) { [pscustomobject]@{ Path = $folder.Path; Before = $old; After = $new; Delta = $new - $old } }
+        }
+    })
+    foreach ($change in $changes | Sort-Object { [math]::Abs([double]$_.Delta) } -Descending) {
+        [void]$script:CompareGrid.Rows.Add($change.Path, (Format-Bytes $change.Before), (Format-Bytes $change.After), (Format-Delta $change.Delta))
+    }
+    if (-not $before.Folders -or -not $after.Folders) { $script:CompareStatus.Text += ' Folder details are available for scans made after this update.' }
 }
 
 function Start-FolderWatcher([string]$Folder) {
@@ -842,7 +951,7 @@ function Complete-Scan($Result) {
     Save-FolderHistory
     $previousSnapshot = @($script:SnapshotRows | Where-Object { $_.Root -eq $Result.Root } | Select-Object -First 1)
     $previousBytes = if ($previousSnapshot.Count -gt 0) { [long]$previousSnapshot[0].Bytes } else { [long]$Result.Bytes }
-    $snapshot = [pscustomobject]@{ Time = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); Root = $Result.Root; Bytes = [long]$Result.Bytes; Delta = ([long]$Result.Bytes - $previousBytes); Files = [int]$Result.FileCount }
+    $snapshot = [pscustomobject]@{ Time = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); Root = $Result.Root; Bytes = [long]$Result.Bytes; Delta = ([long]$Result.Bytes - $previousBytes); Files = [int]$Result.FileCount; Folders = @($Result.FolderSummary) }
     $script:SnapshotRows.Insert(0, $snapshot)
     while ($script:SnapshotRows.Count -gt 2000) { $script:SnapshotRows.RemoveAt($script:SnapshotRows.Count - 1) }
     Save-TrackingHistory
@@ -855,6 +964,8 @@ function Complete-Scan($Result) {
     $script:ReviewNote.Text = 'Review before removing anything. File size and age do not tell us whether it is important.'
     Build-FolderTree $Result.Root
     Update-Treemap $Result.Root
+    Update-ReviewGrid
+    Update-ScanComparisonChoices
     Start-FolderWatcher $Result.Root
 }
 
@@ -872,6 +983,9 @@ function Start-Scan([string]$Folder) {
     $scanScript = {
         param([string]$base, $progressQueue, $cancelToken, $excludedSettings)
         $files = [System.Collections.Generic.List[object]]::new()
+        $folderOrder = [System.Collections.Generic.List[string]]::new()
+        $downloadRoot = (Join-Path $env:USERPROFILE 'Downloads').TrimEnd('\') + '\'
+        $oldCutoff = (Get-Date).AddDays(-90)
         $fileIndex = @{}
         $folderSizes = @{}
         $typeStats = @{}
@@ -890,6 +1004,7 @@ function Start-Scan([string]$Folder) {
             }
             if ($excluded) { continue }
             $folderCount++
+            $folderOrder.Add($current)
             if (($folderCount % 25) -eq 0) { $progressQueue.Enqueue([pscustomobject]@{ Source = 'ScanProgress'; Folders = $folderCount; Files = $fileCount }) }
             try {
                 if (-not $folderSizes.ContainsKey($current)) { $folderSizes[$current] = [long]0 }
@@ -905,26 +1020,40 @@ function Start-Scan([string]$Folder) {
                         if (-not $typeStats.ContainsKey($extension)) { $typeStats[$extension] = [pscustomobject]@{ Extension = $extension; Count = [long]0; Bytes = [long]0 } }
                         $typeStats[$extension].Count++
                         $typeStats[$extension].Bytes += [long]$item.Length
-                        $walk = $current
-                        while ($walk) {
-                            if (-not $folderSizes.ContainsKey($walk)) { $folderSizes[$walk] = [long]0 }
-                            $folderSizes[$walk] = [long]$folderSizes[$walk] + [long]$item.Length
-                            if ($walk.Equals($base, [System.StringComparison]::OrdinalIgnoreCase)) { break }
-                            $walk = [System.IO.Path]::GetDirectoryName($walk)
-                        }
+                        $folderSizes[$current] = [long]$folderSizes[$current] + [long]$item.Length
+                        if ($files.Count -ge 300 -and [long]$item.Length -le [long]$files[0].Size) { continue }
                         $hint = 'Review purpose before cleanup'
-                        $downloadRoot = Join-Path $env:USERPROFILE 'Downloads'
                         $extension = $item.Extension.ToLowerInvariant()
-                        if ($item.FullName.StartsWith(($downloadRoot.TrimEnd('\') + '\'), [System.StringComparison]::OrdinalIgnoreCase) -and $item.LastWriteTime -lt (Get-Date).AddDays(-90)) {
+                        if ($item.FullName.StartsWith($downloadRoot, [System.StringComparison]::OrdinalIgnoreCase) -and $item.LastWriteTime -lt $oldCutoff) {
                             $hint = 'Older download · review if no longer needed'
-                        } elseif ($extension -in @('.exe','.msi','.msix','.appx') -and $item.LastWriteTime -lt (Get-Date).AddDays(-90)) {
+                        } elseif ($extension -in @('.exe','.msi','.msix','.appx') -and $item.LastWriteTime -lt $oldCutoff) {
                             $hint = 'Older installer · review whether you still need the setup file'
                         } elseif ($extension -in @('.tmp','.temp','.bak')) {
                             $hint = 'Temporary or backup type · confirm it is safe to remove'
                         } elseif ($item.Length -ge 1GB) {
                             $hint = 'Large file · confirm you still need it'
                         }
-                        $files.Add([pscustomobject]@{ Name = $item.Name; Size = [long]$item.Length; Modified = $item.LastWriteTime.ToString('yyyy-MM-dd'); Hint = $hint; Path = $item.FullName })
+                        $candidate = [pscustomobject]@{ Name = $item.Name; Size = [long]$item.Length; Modified = $item.LastWriteTime.ToString('yyyy-MM-dd'); Hint = $hint; Path = $item.FullName }
+                        if ($files.Count -lt 300) {
+                            $files.Add($candidate)
+                            $position = $files.Count - 1
+                            while ($position -gt 0) {
+                                $parent = [int][math]::Floor(($position - 1) / 2)
+                                if ([long]$files[$parent].Size -le [long]$files[$position].Size) { break }
+                                $swap = $files[$parent]; $files[$parent] = $files[$position]; $files[$position] = $swap
+                                $position = $parent
+                            }
+                        } else {
+                            $files[0] = $candidate
+                            $position = 0
+                            while (($position * 2 + 1) -lt $files.Count) {
+                                $child = $position * 2 + 1
+                                if (($child + 1) -lt $files.Count -and [long]$files[$child + 1].Size -lt [long]$files[$child].Size) { $child++ }
+                                if ([long]$files[$position].Size -le [long]$files[$child].Size) { break }
+                                $swap = $files[$position]; $files[$position] = $files[$child]; $files[$child] = $swap
+                                $position = $child
+                            }
+                        }
                     } catch { $errors++ }
                 }
                 foreach ($directory in [System.IO.Directory]::EnumerateDirectories($current)) {
@@ -939,6 +1068,11 @@ function Start-Scan([string]$Folder) {
                     } catch { $errors++ }
                 }
             } catch { $errors++ }
+        }
+        for ($i = $folderOrder.Count - 1; $i -gt 0; $i--) {
+            $childPath = $folderOrder[$i]
+            $parentPath = [System.IO.Path]::GetDirectoryName($childPath)
+            if ($parentPath -and $folderSizes.ContainsKey($parentPath)) { $folderSizes[$parentPath] = [long]$folderSizes[$parentPath] + [long]$folderSizes[$childPath] }
         }
         $folderSummary = @($folderSizes.GetEnumerator() | Where-Object { $_.Key -ne $base } | Sort-Object Value -Descending | Select-Object -First 100 | ForEach-Object { [pscustomobject]@{ Path = [string]$_.Key; Bytes = [long]$_.Value } })
         [pscustomobject]@{ Files = @($files | Sort-Object Size -Descending | Select-Object -First 300); TypeStats = @($typeStats.Values | Sort-Object Bytes -Descending | Select-Object -First 50); FolderSummary = $folderSummary; Index = $fileIndex; FolderSizes = $folderSizes; Bytes = $bytes; FileCount = $fileCount; Errors = $errors; Root = $base; IsCancelled = $cancelToken.IsCancellationRequested }
@@ -1180,7 +1314,11 @@ $script:LargeFilesGrid.add_SelectionChanged({
     $script:RecycleFileButton.Enabled = $hasSelection
     if ($hasSelection) {
         $row = $script:LargeFilesGrid.SelectedRows[0]
-        $script:ReviewNote.Text = [string]$row.Cells[0].Value + '  ·  ' + [string]$row.Cells[1].Value + '  ·  ' + [string]$row.Cells[4].Value
+        $path = [string]$row.Cells[4].Value
+        if ($script:KeepPaths.Contains($path)) {
+            $script:RecycleFileButton.Enabled = $false
+            $script:ReviewNote.Text = 'Marked to keep  ·  ' + $path
+        } else { $script:ReviewNote.Text = [string]$row.Cells[0].Value + '  ·  ' + [string]$row.Cells[1].Value + '  ·  ' + $path }
     } else {
         $script:ReviewNote.Text = 'File age or size cannot tell us whether a file is important. Review before removing anything.'
     }
@@ -1195,6 +1333,10 @@ $script:RecycleFileButton.Add_Click({
     if ($script:LargeFilesGrid.SelectedRows.Count -eq 0) { return }
     $selected = $script:LargeFilesGrid.SelectedRows[0]
     $selectedPath = [string]$selected.Cells[4].Value
+    if ($script:KeepPaths.Contains($selectedPath)) {
+        [System.Windows.Forms.MessageBox]::Show('This file is marked to keep. Remove its keep mark in Review queue first.', 'Storage Tracker') | Out-Null
+        return
+    }
     $selectedSize = [string]$selected.Cells[1].Value
     $answer = [System.Windows.Forms.MessageBox]::Show("Move this selected file to the Recycle Bin?`n`n$selectedSize  $selectedPath`n`nYou can restore it from the Recycle Bin.", 'Confirm file cleanup', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
     if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
@@ -1333,7 +1475,8 @@ $tabs.TabPages.Add($activityTab)
 $activityLayout = [System.Windows.Forms.TableLayoutPanel]::new()
 $activityLayout.Dock = 'Fill'
 $activityLayout.ColumnCount = 1
-$activityLayout.RowCount = 3
+$activityLayout.RowCount = 4
+$activityLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new('AutoSize'))
 $activityLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new('AutoSize'))
 $activityLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new('AutoSize'))
 $activityLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Percent', 100))
@@ -1380,13 +1523,31 @@ $script:AutoStartCheck.Add_CheckedChanged({
 })
 $watchControls.Controls.Add($script:AutoStartCheck)
 $activityLayout.Controls.Add($watchControls, 0, 1)
+$activityFilters = [System.Windows.Forms.FlowLayoutPanel]::new()
+$activityFilters.Dock = 'Top'
+$activityFilters.AutoSize = $true
+$activityFilters.Controls.Add((New-Label 'Search history' 9 $false $script:Theme.Muted))
+$script:ActivitySearch = [System.Windows.Forms.TextBox]::new()
+$script:ActivitySearch.Width = 220
+$script:ActivitySearch.AccessibleName = 'Search activity paths and events'
+$activityFilters.Controls.Add($script:ActivitySearch)
+$script:ActivityPeriod = [System.Windows.Forms.ComboBox]::new()
+$script:ActivityPeriod.DropDownStyle = 'DropDownList'
+[void]$script:ActivityPeriod.Items.AddRange([object[]]@('All time','Today','Last 7 days','Last 30 days'))
+$script:ActivityPeriod.SelectedIndex = 0
+$activityFilters.Controls.Add($script:ActivityPeriod)
+$script:ActivityCountLabel = New-Label '' 9 $false $script:Theme.Muted
+$activityFilters.Controls.Add($script:ActivityCountLabel)
+$activityLayout.Controls.Add($activityFilters, 0, 2)
 $script:ActivityGrid = New-Grid @('Time', 'Event', 'Size change', 'Path', 'Details')
 $script:ActivityGrid.Columns[0].FillWeight = 18
 $script:ActivityGrid.Columns[1].FillWeight = 12
 $script:ActivityGrid.Columns[2].FillWeight = 12
 $script:ActivityGrid.Columns[3].FillWeight = 42
 $script:ActivityGrid.Columns[4].FillWeight = 24
-$activityLayout.Controls.Add($script:ActivityGrid, 0, 2)
+$activityLayout.Controls.Add($script:ActivityGrid, 0, 3)
+$script:ActivitySearch.Add_TextChanged({ $script:ActivityFilterChanged = Get-Date })
+$script:ActivityPeriod.Add_SelectedIndexChanged({ Update-ActivityGrid })
 
 # Drive history tab
 $driveHistoryTab = [System.Windows.Forms.TabPage]::new('Drive history')
@@ -1604,6 +1765,116 @@ $script:LargeFilesGrid.add_CellDoubleClick({
     }
 })
 
+# Review queue tab
+$reviewTab = [System.Windows.Forms.TabPage]::new('Review queue')
+$reviewTab.BackColor = $script:Theme.Background
+$reviewTab.Padding = [System.Windows.Forms.Padding]::new(16)
+$tabs.TabPages.Add($reviewTab)
+$reviewLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+$reviewLayout.Dock = 'Fill'; $reviewLayout.ColumnCount = 1; $reviewLayout.RowCount = 3
+$reviewLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new('AutoSize'))
+$reviewLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new('AutoSize'))
+$reviewLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Percent', 100))
+$reviewTab.Controls.Add($reviewLayout)
+$reviewLayout.Controls.Add((New-Label 'Review files and remember what to keep' 16 $true), 0, 0)
+$reviewControls = [System.Windows.Forms.FlowLayoutPanel]::new()
+$reviewControls.Dock = 'Top'; $reviewControls.AutoSize = $true
+$script:ReviewMode = [System.Windows.Forms.ComboBox]::new()
+$script:ReviewMode.DropDownStyle = 'DropDownList'; $script:ReviewMode.Width = 130
+[void]$script:ReviewMode.Items.AddRange([object[]]@('Suggestions','All scanned','Kept paths'))
+$script:ReviewMode.SelectedIndex = 0
+$reviewControls.Controls.Add($script:ReviewMode)
+$reviewControls.Controls.Add((New-Label 'Older than' 9 $false $script:Theme.Muted))
+$script:ReviewAge = [System.Windows.Forms.ComboBox]::new()
+$script:ReviewAge.DropDownStyle = 'DropDownList'; $script:ReviewAge.Width = 95
+[void]$script:ReviewAge.Items.AddRange([object[]]@(30,90,180,365))
+$script:ReviewAge.SelectedItem = 90
+$reviewControls.Controls.Add($script:ReviewAge)
+$reviewControls.Controls.Add((New-Label 'days' 9 $false $script:Theme.Muted))
+$keepButton = New-Button 'Mark to keep'
+$unkeepButton = New-Button 'Remove keep mark'
+$reviewOpen = New-Button 'Open location'
+$archiveButton = New-Button 'Copy to archive folder'
+$reviewControls.Controls.Add($keepButton); $reviewControls.Controls.Add($unkeepButton); $reviewControls.Controls.Add($reviewOpen); $reviewControls.Controls.Add($archiveButton)
+$reviewControls.Controls.Add((New-Label 'Suggestions cover the largest 300 files from the last scan.' 9 $false $script:Theme.Muted))
+$reviewLayout.Controls.Add($reviewControls, 0, 1)
+$script:ReviewGrid = New-Grid @('File','Size','Modified','Reason to review','Location')
+$reviewLayout.Controls.Add($script:ReviewGrid, 0, 2)
+$script:ReviewMode.Add_SelectedIndexChanged({ Update-ReviewGrid })
+$script:ReviewAge.Add_SelectedIndexChanged({
+    if ($script:ReviewAge.SelectedItem) { $script:ReviewDays = [int]$script:ReviewAge.SelectedItem }
+    if ($script:PreferencesLoaded) { Save-AppSettings; Update-ReviewGrid }
+})
+$keepButton.Add_Click({
+    if ($script:ReviewGrid.SelectedRows.Count -eq 0) { return }
+    $path = [string]$script:ReviewGrid.SelectedRows[0].Cells[4].Value
+    if ($path) { [void]$script:KeepPaths.Add($path); Save-AppSettings; Update-ReviewGrid }
+})
+$unkeepButton.Add_Click({
+    if ($script:ReviewGrid.SelectedRows.Count -eq 0) { return }
+    $path = [string]$script:ReviewGrid.SelectedRows[0].Cells[4].Value
+    if ($path -and $script:KeepPaths.Remove($path)) { Save-AppSettings; Update-ReviewGrid }
+})
+$reviewOpen.Add_Click({
+    if ($script:ReviewGrid.SelectedRows.Count -eq 0) { return }
+    $path = [string]$script:ReviewGrid.SelectedRows[0].Cells[4].Value
+    if (Test-Path -LiteralPath $path -PathType Leaf) { Start-Process explorer.exe -ArgumentList "/select,`"$path`"" }
+})
+$archiveButton.Add_Click({
+    if ($script:ReviewGrid.SelectedRows.Count -eq 0) { return }
+    $source = [string]$script:ReviewGrid.SelectedRows[0].Cells[4].Value
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { return }
+    $dialog = [System.Windows.Forms.FolderBrowserDialog]::new()
+    $dialog.Description = 'Choose a folder for a copy of the selected file'
+    try {
+        if ($dialog.ShowDialog($form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        $destination = Join-Path $dialog.SelectedPath ([System.IO.Path]::GetFileName($source))
+        if (Test-Path -LiteralPath $destination) {
+            [System.Windows.Forms.MessageBox]::Show('A file with that name already exists in the destination. Choose another folder.', 'Storage Tracker') | Out-Null
+            return
+        }
+        $answer = [System.Windows.Forms.MessageBox]::Show("Copy this file to the archive folder? The original stays in place.`n`n$destination", 'Copy to archive', [System.Windows.Forms.MessageBoxButtons]::YesNo)
+        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        Add-Type -AssemblyName Microsoft.VisualBasic
+        [Microsoft.VisualBasic.FileIO.FileSystem]::CopyFile($source, $destination, [Microsoft.VisualBasic.FileIO.UIOption]::AllDialogs, [Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException)
+        [System.Windows.Forms.MessageBox]::Show('Copy completed. The original file remains in place.', 'Storage Tracker') | Out-Null
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show('Copy did not complete: ' + $_.Exception.Message, 'Storage Tracker') | Out-Null
+    } finally { $dialog.Dispose() }
+})
+
+# Compare saved scans tab
+$compareTab = [System.Windows.Forms.TabPage]::new('Compare scans')
+$compareTab.BackColor = $script:Theme.Background
+$compareTab.Padding = [System.Windows.Forms.Padding]::new(16)
+$tabs.TabPages.Add($compareTab)
+$compareLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+$compareLayout.Dock = 'Fill'; $compareLayout.ColumnCount = 1; $compareLayout.RowCount = 4
+for ($i = 0; $i -lt 3; $i++) { $compareLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new('AutoSize')) }
+$compareLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Percent', 100))
+$compareTab.Controls.Add($compareLayout)
+$compareLayout.Controls.Add((New-Label 'Compare saved folder scans' 16 $true), 0, 0)
+$compareControls = [System.Windows.Forms.FlowLayoutPanel]::new()
+$compareControls.Dock = 'Top'; $compareControls.AutoSize = $true
+$script:CompareRoot = [System.Windows.Forms.ComboBox]::new()
+$script:CompareRoot.DropDownStyle = 'DropDownList'; $script:CompareRoot.Width = 240
+$script:CompareEarlier = [System.Windows.Forms.ComboBox]::new()
+$script:CompareEarlier.DropDownStyle = 'DropDownList'; $script:CompareEarlier.Width = 210; $script:CompareEarlier.DisplayMember = 'Label'
+$script:CompareLater = [System.Windows.Forms.ComboBox]::new()
+$script:CompareLater.DropDownStyle = 'DropDownList'; $script:CompareLater.Width = 210; $script:CompareLater.DisplayMember = 'Label'
+$compareControls.Controls.Add((New-Label 'Folder' 9 $false $script:Theme.Muted)); $compareControls.Controls.Add($script:CompareRoot)
+$compareControls.Controls.Add((New-Label 'Earlier' 9 $false $script:Theme.Muted)); $compareControls.Controls.Add($script:CompareEarlier)
+$compareControls.Controls.Add((New-Label 'Later' 9 $false $script:Theme.Muted)); $compareControls.Controls.Add($script:CompareLater)
+$compareButton = New-Button 'Compare' $true
+$compareControls.Controls.Add($compareButton)
+$compareLayout.Controls.Add($compareControls, 0, 1)
+$script:CompareStatus = New-Label 'Save two scans of the same folder to compare them.' 9 $false $script:Theme.Muted
+$compareLayout.Controls.Add($script:CompareStatus, 0, 2)
+$script:CompareGrid = New-Grid @('Folder','Earlier size','Later size','Change')
+$compareLayout.Controls.Add($script:CompareGrid, 0, 3)
+$script:CompareRoot.Add_SelectedIndexChanged({ Update-ComparisonDates })
+$compareButton.Add_Click({ Show-ScanComparison })
+
 # File type summary tab
 $typesTab = [System.Windows.Forms.TabPage]::new('File types')
 $typesTab.BackColor = $script:Theme.Background
@@ -1664,6 +1935,10 @@ $script:DuplicateGrid.add_CellDoubleClick({
 $script:EventTimer = [System.Windows.Forms.Timer]::new()
 $script:EventTimer.Interval = 250
 $script:EventTimer.add_Tick({
+    if ($script:ActivityFilterChanged -and ((Get-Date) - $script:ActivityFilterChanged).TotalMilliseconds -ge 400) {
+        $script:ActivityFilterChanged = $null
+        Update-ActivityGrid
+    }
     $queued = $null
     $processed = 0
     while ($processed -lt 200 -and $script:EventQueue.TryDequeue([ref]$queued)) {
@@ -1738,8 +2013,12 @@ $form.Add_Shown({
     $script:AutoStartCheck.Checked = (Test-Path -LiteralPath (Get-StartupShortcutPath))
     $script:LoadingAutoStart = $false
     foreach ($option in $script:ScanSchedule.Items) { if ([int]$option.Value -eq $savedInterval) { $script:ScanSchedule.SelectedItem = $option; break } }
+    $script:ReviewAge.SelectedItem = $script:ReviewDays
+    $script:PreferencesLoaded = $true
     Update-ScanSchedule
     Update-ActivityGrid
+    Update-ReviewGrid
+    Update-ScanComparisonChoices
     Update-DriveHistoryGrid
     foreach ($drive in [System.IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.DriveType -ne [System.IO.DriveType]::CDRom }) {
         if (-not $script:DriveChoice.Items.Contains($drive.RootDirectory.FullName)) { [void]$script:DriveChoice.Items.Add($drive.RootDirectory.FullName) }
